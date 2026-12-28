@@ -10,16 +10,13 @@
 "error.request" = "Could not ask encore-patch";
 "error.setting" = "Could not change this";
 "starting" = "Starting…";
-"store.compatibility" = "App Store compatibility";
-"store.enabled" = "The App Store sees iOS 18.7, so it offers apps that need a newer iOS, up to 18. Turn this off to keep apps from updating to versions that have to be patched.";
-"store.disabled" = "The App Store sees iOS %@. Apps that need a newer one cannot be downloaded or updated. The list of updates changes the next time you open the App Store.";
-"store.downloads" = "decrypt.day downloads";
-"store.downloads.none" = "Off";
-"store.downloads.newest" = "iOS 26 and 27 apps only";
-"store.downloads.all" = "All apps";
-"store.downloads.on" = "Every app shows GET* in the App Store, which installs a decrypted copy from decrypt.day instead of Apple's.";
-"store.downloads.off" = "Downloads go through the App Store. Apps that need iOS 26 or 27 can only come from decrypt.day, because %@ cannot decrypt them.";
-"store.downloads.newest.hint" = "Apps whose current version needs iOS 26 or 27 show GET* in the App Store, which installs a decrypted copy from decrypt.day. All other apps come from Apple.";
+"purchase.toggle" = "Download and update version override";
+"purchase.version" = "Reported iOS version";
+"purchase.hint" = "Report iOS %@ when downloading or updating apps. Turn off version spoofing in AppStoreTroller first.";
+"purchase.format" = "Enter a version such as 18.8 or 18.7.1. Apps requiring iOS 19 or later may not run.";
+"purchase.save" = "Save";
+"purchase.invalid" = "Enter a version from 16.0 to 99.99.99, such as 18.8 or 18.7.1.";
+
 "updates" = "Update patches automatically";
 "updates.on" = "When a new version of Encore Lite patches differently, it updates all patched apps by itself, one after the other.";
 "updates.off" = "After an update of Encore Lite, patched apps keep their older patch until you choose Update All Patches, or tap one and choose Update Patch. Newly installed apps are still patched by themselves.";

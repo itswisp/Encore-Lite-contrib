@@ -36,8 +36,6 @@ from ios17 import parts as ios17  # noqa: E402
 
 PATCHER = [HERE / 'patcher' / n for n in ('metallib.cpp', 'fixups.cpp', 'rewrite.cpp', 'exports.cpp', 'ipa.cpp', 'main.mm')]
 FLAGS = ['-O2', '-Wall', '-Werror', '-Wno-missing-field-initializers', '-framework', 'Foundation', '-lz']
-SUPPORT = subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip() + '/System/iOSSupport/'
-UIKIT = ('-iframework', SUPPORT + 'System/Library/Frameworks', '-isystem', SUPPORT + 'usr/include', '-framework', 'UIKit')
 TIME = 1797984000      # fixed, so the same inputs give the same package
 # architecture -> its number in patcher/main.mm, where its files are, whether the libraries are copied into the apps, and how its launchd
 # jobs name one of iOS's own files (RootHide's tools take every path inside the jailbreak's folder).
@@ -124,7 +122,7 @@ def job(label, program, **more):
     return plistlib.dumps(dict(Label=label, ProgramArguments=program, RunAtLoad=True, UserName='root', **more))
 
 
-def components(jailbreak, patcher, installer, launch, store, cellular, data):
+def components(jailbreak, patcher, installer, launch, cellular, data):
     """Every file of the package: path below the jailbreak's root -> (contents, mode)."""
     number, root, embeds, system = jailbreak
     build = ROOT / 'build'
@@ -138,14 +136,12 @@ def components(jailbreak, patcher, installer, launch, store, cellular, data):
         'usr/libexec/encore-lite/widget-memory': outside_the_sandbox(widgets) if number == 2 else widgets,
         TWEAKS + 'EncoreInstaller.dylib': installer,
         TWEAKS + 'EncoreLaunch.dylib': launch,
-        TWEAKS + 'EncoreStore.dylib': store,
         TWEAKS + 'EncoreCellular.dylib': cellular,
     }
     texts = {
         **ios16.texts(data), **ios17.texts(embeds),
         TWEAKS + 'EncoreInstaller.plist': HERE / 'installer/EncoreInstaller.plist',
         TWEAKS + 'EncoreLaunch.plist': HERE / 'launch/EncoreLaunch.plist',
-        TWEAKS + 'EncoreStore.plist': HERE / 'store/EncoreStore.plist',
         TWEAKS + 'EncoreCellular.plist': HERE / 'cellular/EncoreCellular.plist',
         'usr/share/doc/encore-lite/LICENSE': ROOT / 'LICENSE',
         'usr/share/doc/encore-lite/THIRD_PARTY_NOTICES.md': ROOT / 'THIRD_PARTY_NOTICES.md',
@@ -235,11 +231,11 @@ def main():
                 pool.submit(device, PATCHER, architecture + '/encore-patch', '-std=c++17', '-DENCORE_JAILBREAK=%d' % number,
                             entitlements=HERE / 'patcher/entitlements.plist'),
                 *(pool.submit(device, [HERE / folder / (name + '.m')], '%s/%s.dylib' % (architecture, name), '-dynamiclib', '-install_name',
-                              '%s/%s%s.dylib' % (root, TWEAKS, name), *more, architectures=('arm64', 'arm64e'))
-                  for folder, name, more in (('installer', 'EncoreInstaller', ()), ('launch', 'EncoreLaunch', ()), ('cellular', 'EncoreCellular', ()), ('store', 'EncoreStore', (*UIKIT, '-framework', 'QuartzCore')))))
+                              '%s/%s%s.dylib' % (root, TWEAKS, name), architectures=('arm64', 'arm64e'))
+                  for folder, name in (('installer', 'EncoreInstaller'), ('launch', 'EncoreLaunch'), ('cellular', 'EncoreCellular'))))
         host.result()
-        for architecture, (patcher, installer, launch, cellular, store) in built.items():
-            files = components(JAILBREAKS[architecture], patcher.result(), installer.result(), launch.result(), store.result(), cellular.result(), data)
+        for architecture, (patcher, installer, launch, cellular) in built.items():
+            files = components(JAILBREAKS[architecture], patcher.result(), installer.result(), launch.result(), cellular.result(), data)
             out = package(architecture, files)
             print('%s: %d files, %.1f MB' % (out, len(files), out.stat().st_size / 1e6))
 

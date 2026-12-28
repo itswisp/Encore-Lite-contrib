@@ -1,15 +1,13 @@
 Package: dev.px86.encore-lite
 Name: Encore Lite
-Version: 0.5.5
+Version: 0.5.5+store5
 Architecture: @ARCHITECTURE@
 Section: Tweaks
-Maintainer: px86 <68357832+px86-dev@users.noreply.github.com>
+Maintainer: itswisp <278270183+itswisp@users.noreply.github.com>
 Author: px86
 Depends: firmware (>= 16.0), ellekit (>= 1.2), ai.akemi.appsyncunified | xyz.cypwn.appsyncunified | net.angelxwind.appsyncunified | com.dao.appsyncunified, ldid, launchctl
 Conflicts: dev.px86.encore-lite17
 Replaces: dev.px86.encore-lite17
 Description: Run App Store apps that need a newer iOS, up to iOS 18.
- Get an app from the App Store as usual. Encore Lite lets your iPhone install it,
- then adapts it on the phone so it opens. This takes a moment after each
- install or update, and opening the app before that says so. Not every app
- works.
+ Local test build with an optional download and update version override.
+ Disable other App Store version overrides before enabling it.

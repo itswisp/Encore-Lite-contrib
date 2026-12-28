@@ -1,7 +1,5 @@
 // Encore Lite: the app that controls Encore Lite on the phone.
 //
-//   App Store compatibility   the switch EncoreInstaller asks: while the file kOffFile exists the phone reports its real iOS
-//   decrypt.day downloads     off, only for apps for iOS 26 and 27, or for all that need a newer iOS (DecryptDay.m, Install.m)
 //   Update patches automatically   while off, patched apps wait for the user after an update of Encore Lite
 //   Apps                      those that need a newer iOS and what became of them, with Patch and Restore for each
 //   Live Log                  what encore-patch and its decryption helper write, as they write it
@@ -10,8 +8,8 @@
 //   Recent Crashes            what ended the listed apps, from the crash reports
 //   Export Logs               one zip of Encore's logs and the crash reports that concern it
 //
-// It runs as mobile and changes no app itself. encore-patch says what there is in files (report in patcher/main.mm) and does what this
-#import "../DecryptDayMode.h"
+// The daemon handles patching. Share only the selected download version with appstored.
+#import "../installer/PurchaseVersion.h"
 #import "../System.h"
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
@@ -30,7 +28,6 @@
 #include <objc/message.h>
 
 
-static NSString *const kOffFile = @"/private/var/tmp/encore-installer.off";
 static NSString *const kExports = @"/private/var/tmp/encore-exports";       // exportApp in patcher/main.mm
 static NSString *const kCrashes = @"/private/var/mobile/Library/Logs/CrashReporter";
 static NSString *const kChoices = @"/private/var/tmp/encore-choices";       // read by serveRequests in patcher/main.mm
@@ -161,24 +158,12 @@ static BOOL allowNetwork(void) {
     return done;
 }
 
-// ---- App Store compatibility ------------------------------------------------
 
-static BOOL there(NSString *file) { return !access(file.fileSystemRepresentation, F_OK); }
-static BOOL reportsNewer(void) { return !there(kOffFile); }
-static BOOL hasDecryptDay(void) { return ELSystemHere() != NULL; }
-static NSString *decryptDayName(void) { return @[@"off", @"iOS 26 and 27", @"all"][ELDecryptDay()]; }       // for the logs
-static NSString *setDecryptDay(ELDecryptDayMode mode) {
-    if (mode == ELDecryptDayOff) return unlink(EL_DECRYPT_DAY_FILE) && errno != ENOENT ? @(strerror(errno)) : nil;
-    // Written beside it first: the App Store may look at any time.
-    const char *next = EL_DECRYPT_DAY_FILE ".new", *text = mode == ELDecryptDayNewest ? "newest" : "all";
-    unlink(next);
-    int fd = open(next, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
-    if (fd < 0) return @(strerror(errno));
-    const BOOL whole = write(fd, text, strlen(text)) == (ssize_t)strlen(text);
-    if (close(fd) || !whole || rename(next, EL_DECRYPT_DAY_FILE)) { NSString *why = @(strerror(errno)); unlink(next); return why; }
-    return nil;
+static NSString *downloadVersion(void) {
+    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"purchaseVersion"];
+    return ELPurchaseVersion() ?: (ELValidVersion(saved) ? saved : EL_DEFAULT_VERSION);
 }
-// The switches are on without their file.
+static BOOL hasDecryptDay(void) { return ELSystemHere() != NULL; }
 static NSString *setSwitch(NSString *file, BOOL on) {
     if (on) return unlink(file.fileSystemRepresentation) && errno != ENOENT ? @(strerror(errno)) : nil;
     int fd = open(file.fileSystemRepresentation, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
@@ -349,8 +334,9 @@ static void removeZips(void) {
 }
 static NSURL *exportLogs(void) {
     Zip *zip = [Zip new]; NSArray *apps = appList(); struct utsname machine; uname(&machine);
-    NSMutableString *summary = [NSMutableString stringWithFormat:@"Encore Lite %@\nDate: %@\nModel: %s\niOS: %@\nApp Store compatibility: %@\ndecrypt.day downloads: %@\nAutomatic updates: %@\nJailbreak: %@\nNetwork: %@\n",
-        packageVersion(), NSDate.date, machine.machine, UIDevice.currentDevice.systemVersion, reportsNewer() ? @"on" : @"off", decryptDayName(), updatesByItself() ? @"on" : @"off", jailbreakName(), networkState()];
+    NSMutableString *summary = [NSMutableString stringWithFormat:@"Encore Lite %@\nDate: %@\nModel: %s\niOS: %@\nAutomatic updates: %@\nJailbreak: %@\nNetwork: %@\n",
+        packageVersion(), NSDate.date, machine.machine, UIDevice.currentDevice.systemVersion, updatesByItself() ? @"on" : @"off", jailbreakName(), networkState()];
+    [summary appendFormat:@"Purchase version override: %@\n", ELPurchaseVersion() ?: @"off"];
     NSDictionary *active = workingNow();
     NSDate *started = active[@"stepStarted"];
     if (active && [started isKindOfClass:NSDate.class])
@@ -1073,7 +1059,7 @@ static NSString *dayOf(NSDate *date) { return [date isKindOfClass:NSDate.class] 
 }
 @end
 
-enum { SectionSwitch, SectionDecryptDay, SectionNewer, SectionUpdates, SectionApps, SectionFiles, SectionLogs, SectionCount };
+enum { SectionPurchase, SectionNewer, SectionUpdates, SectionApps, SectionFiles, SectionLogs, SectionCount };
 static const NSInteger kFirstOther = SectionFiles;       // of the second tab; those before it are on the home tab
 
 static NSString *const kClear = @"logs";    // a request without an app
@@ -1087,8 +1073,7 @@ static NSString *const kClear = @"logs";    // a request without an app
     NSDictionary *_working;
     NSMutableDictionary<NSString *, NSDate *> *_asked;      // and when
     NSCache<NSString *, UIImage *> *_icons;
-    UISwitch *_switch, *_updates;
-    UIButton *_decryptDay;                      // a menu with the three choices
+    UISwitch *_purchase, *_updates;
     NSMutableSet<NSString *> *_offered;         // exported files the share sheet was opened for
     DownloadVC *_download;
     NSTimer *_timer;
@@ -1102,11 +1087,8 @@ static NSString *const kClear = @"logs";    // a request without an app
     [super viewDidLoad];
     self.navigationItem.title = _troubleshooting ? EL(@"troubleshooting") : @"Encore Lite";
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    _switch = [UISwitch new];
-    [_switch addTarget:self action:@selector(switched) forControlEvents:UIControlEventValueChanged];
-    _decryptDay = [UIButton buttonWithType:UIButtonTypeSystem];
-    _decryptDay.showsMenuAsPrimaryAction = YES;
-    _decryptDay.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    _purchase = [UISwitch new];
+    [_purchase addTarget:self action:@selector(togglePurchase) forControlEvents:UIControlEventValueChanged];
     _updates = [UISwitch new];
     [_updates addTarget:self action:@selector(switchedUpdates) forControlEvents:UIControlEventValueChanged];
 
@@ -1131,9 +1113,11 @@ static NSString *const kClear = @"logs";    // a request without an app
 - (void)resume {
     [self pause];
     _timer = [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(refresh) userInfo:nil repeats:YES];
-    _switch.on = reportsNewer(); [self showDecryptDay]; _updates.on = updatesByItself();
+    NSString *selected = ELPurchaseVersion();
+    _purchase.on = ELPublishVersion(selected) && selected != nil;
+    _updates.on = updatesByItself();
     if (!_troubleshooting && !appList()) askForList();
-    if (_switch.on && !_troubleshooting) [NewerVersions.shared load:NO];
+    if (!_troubleshooting) [NewerVersions.shared load:NO];
     [self refresh];
 }
 - (void)pause { [_timer invalidate]; _timer = nil; }
@@ -1154,34 +1138,7 @@ static NSString *const kClear = @"logs";    // a request without an app
     UIViewController *top = self.tabBarController ?: self;          // the other tab may be in front
     [(top.presentedViewController ?: top) presentViewController:alert animated:YES completion:nil];
 }
-- (void)switched {
-    NSString *error = setSwitch(kOffFile, _switch.on);
-    if (error) { [_switch setOn:reportsNewer() animated:YES]; [self tell:EL(@"error.setting") because:error]; }
-    [NewerVersions.shared load:YES];        // also when off: the App Store must not go on offering what it was given before
-    [self.tableView reloadData];
-}
-- (void)showDecryptDay {
-    const ELDecryptDayMode now = ELDecryptDay();
-    NSArray *names = @[EL(@"store.downloads.none"), EL(@"store.downloads.newest"), EL(@"store.downloads.all")];
-    NSMutableArray *choices = [NSMutableArray array];
-    for (NSUInteger mode = 0; mode < names.count; mode++) {
-        UIAction *choice = [UIAction actionWithTitle:names[mode] image:nil identifier:nil handler:^(UIAction *action) {
-            NSString *error = setDecryptDay((ELDecryptDayMode)mode);
-            if (error) [self tell:EL(@"error.setting") because:error];
-            [self showDecryptDay];
-            [self.tableView reloadData];
-        }];
-        choice.state = mode == now ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [choices addObject:choice];
-    }
-    _decryptDay.menu = [UIMenu menuWithTitle:@"" children:choices];
-    NSMutableAttributedString *title = [[NSMutableAttributedString alloc] initWithString:[names[now] stringByAppendingString:@" "] attributes:@{NSFontAttributeName: _decryptDay.titleLabel.font}];
-    UIImage *arrows = [UIImage systemImageNamed:@"chevron.up.chevron.down" withConfiguration:[UIImageSymbolConfiguration configurationWithTextStyle:UIFontTextStyleFootnote]];
-    [title appendAttributedString:[NSAttributedString attributedStringWithAttachment:[NSTextAttachment textAttachmentWithImage:[arrows imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]]]];
-    [_decryptDay setAttributedTitle:title forState:UIControlStateNormal];
-    [_decryptDay sizeToFit];
-}
-// From the App Store's GET* button (openURL below).
+// From the decrypt URL (openURL below).
 - (void)startDecryptDownload:(NSString *)input name:(NSString *)name {
     NSString *s = [input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"id([0-9]{6,})" options:0 error:nil];
@@ -1195,6 +1152,46 @@ static NSString *const kClear = @"logs";    // a request without an app
     void (^present)(void) = ^{ [self presentViewController:download animated:YES completion:^{ [download start:appID name:name]; }]; };
     if (self.presentedViewController) [self dismissViewControllerAnimated:NO completion:present];
     else present();
+}
+- (void)savePurchaseVersion:(NSString *)version enabled:(BOOL)enabled {
+    NSString *failure = nil;
+    if (!ELValidVersion(version)) failure = EL(@"purchase.invalid");
+    else if (enabled) {
+        NSError *error = nil;
+        NSData *data = [version dataUsingEncoding:NSASCIIStringEncoding];
+        if (![data writeToFile:@EL_PURCHASE_PATH options:NSDataWritingAtomic error:&error])
+            failure = error.localizedDescription;
+        else if (![ELPurchaseVersion() isEqual:version]) failure = EL(@"error.setting");
+    } else if (unlink(EL_PURCHASE_PATH) && errno != ENOENT) failure = @(strerror(errno));
+    if (!failure) {
+        [NSUserDefaults.standardUserDefaults setObject:version forKey:@"purchaseVersion"];
+        if (!ELPublishVersion(enabled ? version : nil)) {
+            unlink(EL_PURCHASE_PATH);
+            ELPublishVersion(nil);
+            failure = EL(@"error.setting");
+        }
+    }
+    _purchase.on = ELPurchaseVersion() != nil;
+    [self.tableView reloadData];
+    if (failure) [self tell:EL(@"error.setting") because:failure];
+}
+- (void)togglePurchase {
+    [self savePurchaseVersion:downloadVersion() enabled:_purchase.on];
+}
+- (void)editPurchaseVersion {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:EL(@"purchase.version")
+        message:EL(@"purchase.format") preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        field.text = downloadVersion();
+    }];
+    __weak UITextField *entry = alert.textFields.firstObject;
+    [alert addAction:[UIAlertAction actionWithTitle:EL(@"cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:EL(@"purchase.save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *value = [entry.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        [self savePurchaseVersion:value enabled:self->_purchase.on];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)switchedUpdates {
     NSString *error = setSwitch(manualFile(), _updates.on);
@@ -1233,34 +1230,33 @@ static NSString *const kClear = @"logs";    // a request without an app
 }
 - (NSInteger)kind:(NSInteger)section { return _troubleshooting ? kFirstOther + section : section; }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return _troubleshooting ? SectionCount - kFirstOther : kFirstOther; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)index { const NSInteger section = [self kind:index]; return section == SectionDecryptDay ? hasDecryptDay() : section == SectionUpdates ? (_updates.on ? 1 : 2) : section == SectionApps ? MAX((NSInteger)_apps.count, 1) : section == SectionLogs ? 4 : section == SectionNewer ? 1 + _switch.on : 1; }
-// A section without rows takes no room.
-- (CGFloat)tableView:(UITableView *)table heightForHeaderInSection:(NSInteger)index { return ![self tableView:table numberOfRowsInSection:index] ? CGFLOAT_MIN : UITableViewAutomaticDimension; }
-- (CGFloat)tableView:(UITableView *)table heightForFooterInSection:(NSInteger)index { return ![self tableView:table numberOfRowsInSection:index] ? CGFLOAT_MIN : UITableViewAutomaticDimension; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)index { const NSInteger section = [self kind:index]; return section == SectionUpdates ? (_updates.on ? 1 : 2) : section == SectionApps ? MAX((NSInteger)_apps.count, 1) : section == SectionLogs ? 4 : (section == SectionNewer || section == SectionPurchase) ? 2 : 1; }
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)index { const NSInteger section = [self kind:index]; return section == SectionApps ? EL(@"apps") : section == SectionFiles ? EL(@"files") : section == SectionLogs ? EL(@"logs") : nil; }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)index {
     const NSInteger section = [self kind:index];
+    if (section == SectionPurchase) return [NSString stringWithFormat:EL(@"purchase.hint"), downloadVersion()];
     if (section == SectionLogs) return EL(@"logs.hint");
-    if (section == SectionNewer) return !_switch.on ? nil : EL(@"newer.hint");
+    if (section == SectionNewer) return EL(@"newer.hint");
     if (section == SectionFiles) return nil;
     if (section == SectionApps) return _apps.count ? EL(@"apps.hint") : nil;
-    if (section == SectionDecryptDay) return !hasDecryptDay() ? nil : @[[NSString stringWithFormat:EL(@"store.downloads.off"), ELSystemName()], EL(@"store.downloads.newest.hint"), EL(@"store.downloads.on")][ELDecryptDay()];
     if (section == SectionUpdates) return _updates.on ? EL(@"updates.on")
         : EL(@"updates.off");
-    return _switch.on ? EL(@"store.enabled")
-        : [NSString stringWithFormat:EL(@"store.disabled"), UIDevice.currentDevice.systemVersion];
+    return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)at {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     const NSInteger kind = [self kind:at.section];
     UIListContentConfiguration *content = [UIListContentConfiguration subtitleCellConfiguration];
-    if (kind == SectionSwitch) {
-        content.text = EL(@"store.compatibility");
-        cell.accessoryView = _switch;
-    } else if (kind == SectionDecryptDay) {
-        content.text = EL(@"store.downloads");
-        cell.accessoryView = _decryptDay;
+    if (kind == SectionPurchase && at.row == 0) {
+        content.text = EL(@"purchase.toggle");
+        cell.accessoryView = _purchase;
+    } else if (kind == SectionPurchase) {
+        content = [UIListContentConfiguration valueCellConfiguration];
+        content.text = EL(@"purchase.version");
+        content.secondaryText = downloadVersion();
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     } else if (kind == SectionUpdates && at.row == 1) {
         const NSUInteger count = [self updatable].count;
         content.text = count ? [NSString stringWithFormat:EL(@"updates.all.count"), (unsigned long)count] : EL(@"updates.all");
@@ -1269,7 +1265,7 @@ static NSString *const kClear = @"logs";    // a request without an app
     } else if (kind == SectionUpdates) {
         content.text = EL(@"updates");
         cell.accessoryView = _updates;
-    } else if (kind == SectionNewer && at.row == _switch.on) {
+    } else if (kind == SectionNewer && at.row == 1) {
         content = [UIListContentConfiguration valueCellConfiguration];
         content.text = EL(@"versions"); content.secondaryText = [NSString stringWithFormat:@"%lu", (unsigned long)VersionsController.updated.count];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -1327,8 +1323,9 @@ static NSString *const kClear = @"logs";    // a request without an app
     [table deselectRowAtIndexPath:at animated:YES];
     UITableViewCell *cell = [table cellForRowAtIndexPath:at];
     const NSInteger kind = [self kind:at.section];
+    if (kind == SectionPurchase && at.row == 1) [self editPurchaseVersion];
     if (kind == SectionLogs && at.row == 0) [self.navigationController pushViewController:[LogController new] animated:YES];
-    if (kind == SectionNewer) [self.navigationController pushViewController:at.row == _switch.on ? [VersionsController new] : [NewerController new] animated:YES];
+    if (kind == SectionNewer) [self.navigationController pushViewController:at.row == 1 ? [VersionsController new] : [NewerController new] animated:YES];
     if (kind == SectionFiles) [self.navigationController pushViewController:[StoredController new] animated:YES];
     if (kind == SectionLogs && at.row == 1) [self.navigationController pushViewController:[CrashController new] animated:YES];
     if (kind == SectionLogs && at.row == 2 && !_exporting) [self exportFrom:cell];
@@ -1499,7 +1496,7 @@ static NSString *const kClear = @"logs";    // a request without an app
     removeZips();                           // of an export that was cut off
     // Not here: the answer comes from another process. What was asked for before it did not get through, so ask again.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (allowNetwork() && reportsNewer()) dispatch_async(dispatch_get_main_queue(), ^{ [NewerVersions.shared load:YES]; });
+        if (allowNetwork()) dispatch_async(dispatch_get_main_queue(), ^{ [NewerVersions.shared load:YES]; });
     });
     // encore-patch sends them in this app's name.
     [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:UNAuthorizationOptionAlert completionHandler:^(BOOL granted, NSError *error) {}];

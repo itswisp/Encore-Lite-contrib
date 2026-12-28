@@ -24,11 +24,16 @@ with a higher reported firmware version reach the check. On another iOS Sileo ma
 
 ## What happens on iOS 16
 
-1. `EncoreInstaller` ([source](../tweak/installer/EncoreInstaller.m)) lets the App Store deliver, and the installer accept, apps
-   whose minimum is iOS 17 or 18. It reports iOS 18.7 to the store, which then also offers newer versions of apps that
-   run on iOS 16 without help. `/private/var/tmp/encore-installer.off` turns it off.
-   The same switch makes TestFlight report iOS 18.7 (22H20) for beta compatibility checks. On RootHide, enable
-   tweak injection for TestFlight and reopen it after changing the switch. A beta may still need APIs missing on iOS 16.
+1. With **Download and update version override** enabled, [EncoreInstaller](../tweak/installer/EncoreInstaller.m) changes
+   the iOS token in the User-Agent of a matching App Store download or update request. It also enables the local
+   installer compatibility checks for third-party applications. The switch defaults to off. Avoid using
+   another version override at the same time. Tap **Reported iOS version** to change the default
+   of 18.8. You can save a selection with the switch off. The controller persists the enabled selection
+   in `/private/var/tmp/encore-purchase-v1` and publishes its numeric components via Darwin notifications
+   for appstored. Reopen Encore Lite after a reboot to publish the selection again. The local installer
+   still requires the original file guard. The setting does not change the build number, the request
+   body, the update catalog, sign-in requests, the App Store UI or TestFlight. A different version number
+   cannot supply missing APIs. A compatible older version may still be offered.
 2. launchd starts `encore-patch auto` when the folder of installed apps changes. It takes apps that are as the App Store
    delivered them and require iOS 17 to 18, and for each: decrypts a copy, asks this system which imports it lacks, rewrites the
    binaries and shader libraries, signs them, keeps the originals and replaces the files. A failure is tried three times.
@@ -84,6 +89,15 @@ without decrypting them again, in a few seconds each, and stay as they were if a
 
 On a rootful jailbreak the libraries are at the paths apps name, except `ImagePlayground` and `ContactProvider`. `/System` is read-only on
 some of these jailbreaks, so they are in `/usr/lib/encore-lite`, and the apps' load commands are changed to that (0.3.2; before it, dpkg failed there).
+
+## Download and update build
+
+This branch removes the original store and TestFlight version hooks, including the store-page
+download selector. AppStoreTroller is not bundled. The update path matches only `https://downloaddispatch.itunes.apple.com/up/updateProduct` (with optional query). The request filter independently implements the
+purchase-header approach described in [Mineek's project](https://github.com/mineek/appstoretroller)
+and [Nathan's fork](https://github.com/verygenericname/appstoretroller). The separate
+[SINI build](https://sini921.github.io/repo/sileodepiction/appstoretroller/js.json) was used for comparison.
+Account management, credential handling, shortcuts and Control Center features are outside this build.
 
 ## iOS 16.0 to 16.3
 
@@ -206,26 +220,6 @@ the other, and these have to pass:
 - `scripts/compat_check.py lost OLD.dylib`: no name an earlier release gave apps is gone.
 
 An Apple Watch app inside an app is left alone by both.
-
-## Apps from decrypt.day (0.4.0)
-
-iOS 16's kernel cannot open the encryption of apps that need iOS 26 or 27 (`fairplayOpen` fails with -42028, also when the app is caught at its
-start as TrollDecryptJB does). They have to come decrypted. The control app has three choices, kept in `/private/var/tmp/encore-decryptday.on`
-([DecryptDayMode.h](../tweak/DecryptDayMode.h)):
-
-- **Off**: everything comes from the App Store, which sees iOS 18.7.
-- **iOS 26 and 27 apps only**: the App Store's pages see iOS 27, and apps whose current version needs iOS 26 or later read `GET*`. Apple is still
-  asked as iOS 18.7 for all others. What an app needs comes from Apple's search service; until it has answered the button is the App Store's.
-- **All apps**: every button reads `GET*`.
-
-The App Store's `GET*` buttons open the control app, which
-downloads the app from decrypt.day and installs it with iOS's own installer (`tweak/app/Install.m`). It passes the App Store id and name on,
-so the App Store shows OPEN by itself. Such an app is not encrypted, and its signatures do not fit the decrypted code. The control app
-therefore leaves a mark in `/private/var/tmp/encore-decrypted`, named after the bundle identifier; encore-patch signs the marked app again,
-adapts it if it needs iOS 17 or 18, and removes the mark. Until then EncoreLaunch holds the app back.
-
-EncoreStore also corrects buttons with both switches off: an app installed without App Store metadata has a download button there, though it
-is on the phone. It is recognized by its bundle identifier, whose current App Store name comes from Apple's lookup service.
 
 ## Exporting an IPA
 

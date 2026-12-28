@@ -7,6 +7,7 @@
 //
 // It sleeps until launchd spawns something, then watches only widget extensions under app containers.
 #include <CoreFoundation/CoreFoundation.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -108,15 +109,26 @@ int main(void) {
             young |= now() - seen_at[i] < STARTUP_SECONDS;
         }
         // While a widget starts it grows fast and the system reapplies its own limit: look every few milliseconds.
-        struct timespec pause = {0, young ? 3 * 1000 * 1000 : widget_count ? 50 * 1000 * 1000 : 100 * 1000 * 1000};
-        struct kevent event;
         if (!events) {
-            usleep(young ? 3 * 1000 : widget_count ? 50 * 1000 : 250 * 1000);
-        } else if (widget_count || settling) {
-            if (kevent(queue, NULL, 0, &event, 1, &pause) > 0) settling = 30;
-            else if (settling) settling--;
-        } else if (kevent(queue, NULL, 0, &event, 1, NULL) > 0) {
+            usleep(young ? 3000 : 250000);
+            continue;
+        }
+        // Fork events interrupt the resident widget refresh. Keep scanning through exec after a fork.
+        struct timespec pause = {2, 0};
+        if (young || settling) {
+            int ms = young ? 3 : widget_count ? 50 : 100;
+            pause = (struct timespec){0, ms * 1000000};
+        }
+        struct kevent event;
+        int result = kevent(queue, NULL, 0, &event, 1, widget_count || settling ? &pause : NULL);
+        if (result < 0 && errno == EINTR) continue;
+        if (result < 0 || (result > 0 && (event.flags & (EV_ERROR | EV_EOF)))) {
+            close(queue);
+            events = false;
+        } else if (result > 0) {
             settling = 30;
+        } else if (settling) {
+            settling--;
         }
     }
 }

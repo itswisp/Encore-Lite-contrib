@@ -1,11 +1,6 @@
-// EncoreInstaller: let iOS 16 download and install apps that require iOS 17 or 18, and iOS 17 those that require 18.
-//
-// Loaded into installd and its helpers, where the installer compares an app's minimum version with the system's, and
-// into appstored, where the App Store tells Apple which version to send. Apps from Apple are left alone. Also loaded into
-// the App Store and TestFlight for their local compatibility checks.
-// Create /private/var/tmp/encore-installer.off to get the system's own behaviour back.
+// Only the local installer and download and update headers in appstored need this library.
 #import "../AppleApps.h"
-#import "../DecryptDayMode.h"
+#import "PurchaseVersion.h"
 #import "../System.h"
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -13,24 +8,6 @@
 #include <objc/runtime.h>
 #include <os/log.h>
 #include <unistd.h>
-
-// The newest version whose apps iOS 16 and 17 can decrypt: apps that require iOS 26 come only with newer FairPlay data.
-static NSString *const kVersion = @"18.7", *const kBuild = @"22H20";
-
-static BOOL enabled(void) { return access("/private/var/tmp/encore-installer.off", F_OK) != 0; }
-// Those come from decrypt.day, once the App Store offers them.
-static NSString *const kNewestVersion = @"27.2", *const kNewestBuild = @"24B156";
-
-// Apps from decrypt.day (tweak/store) are installed with the version spoof off.
-static BOOL installs(void) { return enabled() || ELDecryptDay() != ELDecryptDayOff; }
-
-// What Apple is told when an app is asked for, nil for the truth. If only the newest apps come from decrypt.day, the others come from Apple, which
-// must not send a version for iOS 26: this phone could not open it.
-static BOOL asksForNewest(void) { return ELDecryptDay() == ELDecryptDayAll; }
-static NSString *storeVersion(void) { return asksForNewest() ? kNewestVersion : enabled() ? kVersion : nil; }
-static NSString *storeBuild(void) { return asksForNewest() ? kNewestBuild : enabled() ? kBuild : nil; }
-// What the App Store's pages are told, which decide whether there is a button to tap.
-static NSString *pageVersion(void) { return ELDecryptDay() != ELDecryptDayOff ? kNewestVersion : enabled() ? kVersion : nil; }
 
 static IMP hook(Class cls, const char *name, id block) {
     Method m = cls ? class_getInstanceMethod(cls, sel_registerName(name)) : NULL;
@@ -49,7 +26,7 @@ static BOOL thirdParty(id bundle) {
 static BOOL watchLayoutTest(id version) { return [[version description] isEqual:@"2.9.9"]; }
 
 static BOOL allow(BOOL answer, id bundle, id version, NSError *__autoreleasing *error) {
-    if (answer || watchLayoutTest(version) || !installs() || !thirdParty(bundle)) return answer;
+    if (answer || watchLayoutTest(version) || !thirdParty(bundle) || !ELPurchaseVersion()) return answer;
     if (error) *error = nil;
     return YES;
 }
@@ -127,168 +104,105 @@ static void hookInstaller(void) {
     }
 }
 
-// ----------------------------------------------------------------------------------------------- downloading
 
-// The request that asks for an app names the system version in its body.
-static NSString *sRealVersion, *sRealBuild;      // before the hook
-// A request also names the system in its User-Agent ("... iOS/16.4 ... build/20E247 ..."). appstored composes that text once and keeps it, so after
-// the switch was changed it went on asking as before.
-static NSURLRequest *withStoreAgent(NSURLRequest *request) {
-    NSString *agent = [request valueForHTTPHeaderField:@"User-Agent"], *version = storeVersion() ?: sRealVersion, *build = storeBuild() ?: sRealBuild;
-    if (!agent.length || !version.length || !build.length) return request;
-    NSString *now = [agent stringByReplacingOccurrencesOfString:@"(?<![A-Za-z])iOS/[0-9.]+" withString:[@"iOS/" stringByAppendingString:version]
-                                                        options:NSRegularExpressionSearch range:NSMakeRange(0, agent.length)];
-    now = [now stringByReplacingOccurrencesOfString:@"(?<![A-Za-z])build/[0-9A-Za-z]+" withString:[@"build/" stringByAppendingString:build]
-                                            options:NSRegularExpressionSearch range:NSMakeRange(0, now.length)];
-    if ([now isEqual:agent]) return request;
-    NSMutableURLRequest *copy = [request mutableCopy];
-    [copy setValue:now forHTTPHeaderField:@"User-Agent"];
-    return copy;
-}
-static NSURLRequest *withStoreVersion(NSURLRequest *request) {
-    request = withStoreAgent(request);
-    NSString *url = request.URL.absoluteString, *version = storeVersion(), *build = storeBuild();
-    if (!version || ![url containsString:@"buyProduct"] || ![url containsString:@"buy.itunes.apple.com"] || !request.HTTPBody) return request;
-    NSPropertyListFormat format = NSPropertyListXMLFormat_v1_0;
-    NSMutableDictionary *body = [NSPropertyListSerialization propertyListWithData:request.HTTPBody options:NSPropertyListMutableContainers format:&format error:nil];
-    if (![body isKindOfClass:NSDictionary.class]) return request;
-    BOOL changed = NO;
-    for (NSString *key in @[@"osVersion", @"mtOsVersion"]) if (body[key]) { body[key] = version; changed = YES; }
-    for (NSString *key in @[@"osBuildNumber", @"mtOsBuildNumber"]) if (body[key]) { body[key] = build; changed = YES; }
-    NSData *data = changed ? [NSPropertyListSerialization dataWithPropertyList:body format:format options:0 error:nil] : nil;
-    if (!data) return request;
-    NSMutableURLRequest *copy = [request mutableCopy];
-    copy.HTTPBody = data;
-    [copy setValue:[NSString stringWithFormat:@"%lu", (unsigned long)data.length] forHTTPHeaderField:@"Content-Length"];
-    return copy;
-}
-
-static void hookStore(void) {
-    dlopen("/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices", RTLD_LAZY);
-    Class device = object_getClass(objc_getClass("AMSDevice")), session = objc_getClass("AMSURLSession");
-    for (NSString *name in @[@"productVersion", @"buildVersion"]) {
-        SEL s = NSSelectorFromString(name); const BOOL build = [name isEqual:@"buildVersion"];
-        NSString *real = [objc_getClass("AMSDevice") respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(objc_getClass("AMSDevice"), s) : nil;
-        if (build) sRealBuild = [real copy]; else sRealVersion = [real copy];
-        __block IMP old = NULL;
-        old = hook(device, sel_getName(s), ^id(id self) {
-            NSString *newer = build ? storeBuild() : storeVersion();
-            return newer ?: ((id (*)(id, SEL))old)(self, s);
-        });
-    }
-    {
-        SEL s = sel_registerName("dataTaskWithRequest:completionHandler:");
-        __block IMP old = NULL;
-        old = hook(session, sel_getName(s), ^id(id self, NSURLRequest *request, id handler) {
-            return ((id (*)(id, SEL, id, id))old)(self, s, withStoreVersion(request), handler);
-        });
-    }
-    {
-        SEL s = sel_registerName("dataTaskWithRequest:");
-        __block IMP old = NULL;
-        old = hook(session, sel_getName(s), ^id(id self, NSURLRequest *request) {
-            return ((id (*)(id, SEL, id))old)(self, s, withStoreVersion(request));
-        });
-    }
-}
-
-// ------------------------------------------------------------------------------------------------- store pages
-
-static NSInteger number(id value) {     // a JSValue
-    SEL s = sel_registerName("toInt32");
-    if ([value respondsToSelector:s]) return ((int32_t (*)(id, SEL))objc_msgSend)(value, s);
-    return [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : NSIntegerMax;
-}
-
-// The scripts behind the store's pages ask the host whether the system is new enough for an app, and put a banner on its
-// page when it is not. Only they get the newer answer: the App Store's own code goes on seeing the real version.
-static void hookPages(void) {
-    dlopen("/System/Library/PrivateFrameworks/JetEngine.framework/JetEngine", RTLD_LAZY);
-    SEL s = sel_registerName("isOSAtLeast:::");
-    __block IMP old = NULL;
-    old = hook(objc_getClass("JetEngine.JSHostObject"), sel_getName(s), ^BOOL(id self, id major, id minor, id patch) {
-        if (((BOOL (*)(id, SEL, id, id, id))old)(self, s, major, minor, patch)) return YES;
-        NSArray<NSString *> *newest = [pageVersion() componentsSeparatedByString:@"."];
-        if (!newest) return NO;
-        const NSInteger wanted = number(major), newestMajor = newest[0].integerValue, newestMinor = newest[1].integerValue;
-        return (wanted < newestMajor || (wanted == newestMajor && number(minor) <= newestMinor));
+// A purchase may be rebuilt after confirmation. Cover the direct setter as well
+// as the completed request, without changing the device or cached global agent.
+static BOOL installEarlyPurchaseHeader(Class cls) {
+    SEL setter = @selector(setValue:forHTTPHeaderField:);
+    Method method = class_getInstanceMethod(cls, setter);
+    if (!method) return NO;
+    typedef void (*Setter)(NSMutableURLRequest *, SEL, NSString *, NSString *);
+    Setter previous = (Setter)method_getImplementation(method);
+    IMP replacement = imp_implementationWithBlock(^(NSMutableURLRequest *request, NSString *value, NSString *field) {
+        if (value.length && field.length && [field caseInsensitiveCompare:@"User-Agent"] == NSOrderedSame &&
+            ELStoreTransfer(request.URL)) {
+            NSString *updated = ELPurchaseAgent(value, ELAgentVersion());
+            if (![updated isEqual:value]) {
+                value = updated;
+                os_log(OS_LOG_DEFAULT, "ELPurchase: early agent");
+            }
+        }
+        previous(request, setter, value, field);
     });
+    class_replaceMethod(cls, setter, replacement, method_getTypeEncoding(method));
+    return YES;
 }
 
-// ------------------------------------------------------------------------------------------------- TestFlight
-
-// Only TestFlight and its bundled frameworks should see the newer OS. UIKit and other system
-// callers still need the real version, as do compiler availability checks.
-static BOOL testFlightCaller(const void *address) {
-    Dl_info info;
-    return dladdr(address, &info) && info.dli_fname &&
-        (strstr(info.dli_fname, "/TestFlight.app/") || strstr(info.dli_fname, "/TestFlightCore.framework/")) && enabled();
-}
-
-static const NSOperatingSystemVersion betaOS = {18, 7, 0};
-static IMP realOS, realOSString, realAtLeast, realDeviceVersion;
-
-static NSOperatingSystemVersion betaVersion(id self, SEL cmd) {
-    if (testFlightCaller(__builtin_return_address(0))) return betaOS;
-    return ((NSOperatingSystemVersion (*)(id, SEL))realOS)(self, cmd);
-}
-
-static NSString *betaVersionString(id self, SEL cmd) {
-    if (testFlightCaller(__builtin_return_address(0))) return @"Version 18.7 (Build 22H20)";
-    return ((NSString *(*)(id, SEL))realOSString)(self, cmd);
-}
-
-static BOOL betaAtLeast(id self, SEL cmd, NSOperatingSystemVersion wanted) {
-    if (!testFlightCaller(__builtin_return_address(0)))
-        return ((BOOL (*)(id, SEL, NSOperatingSystemVersion))realAtLeast)(self, cmd, wanted);
-    if (wanted.majorVersion != betaOS.majorVersion) return wanted.majorVersion < betaOS.majorVersion;
-    if (wanted.minorVersion != betaOS.minorVersion) return wanted.minorVersion < betaOS.minorVersion;
-    return wanted.patchVersion <= betaOS.patchVersion;
-}
-
-static NSString *betaDeviceVersion(id self, SEL cmd) {
-    if (testFlightCaller(__builtin_return_address(0))) return @"18.7";
-    return ((NSString *(*)(id, SEL))realDeviceVersion)(self, cmd);
-}
-
-// Use direct IMPs so the return address above belongs to the caller, not a block trampoline.
-static IMP replaceVersion(Class cls, SEL selector, IMP replacement) {
-    Method method = cls ? class_getInstanceMethod(cls, selector) : NULL;
-    return method ? method_setImplementation(method, replacement) : NULL;
-}
-
-static void hookTestFlight(void) {
-    Class process = object_getClass(NSProcessInfo.processInfo);
-    realOS = replaceVersion(process, @selector(operatingSystemVersion), (IMP)betaVersion);
-    realOSString = replaceVersion(process, @selector(operatingSystemVersionString), (IMP)betaVersionString);
-    realAtLeast = replaceVersion(process, @selector(isOperatingSystemAtLeastVersion:), (IMP)betaAtLeast);
-    realDeviceVersion = replaceVersion(objc_getClass("UIDevice"), sel_registerName("systemVersion"), (IMP)betaDeviceVersion);
-
-    dlopen("/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices", RTLD_LAZY);
-    Class device = object_getClass(objc_getClass("AMSDevice"));
-    for (NSArray *pair in @[@[@"productVersion", @"18.7"], @[@"buildVersion", @"22H20"]]) {
-        SEL s = NSSelectorFromString(pair[0]);
-        NSString *value = pair[1];
-        __block IMP old = NULL;
-        old = hook(device, sel_getName(s), ^id(id self) { return enabled() ? value : ((id (*)(id, SEL))old)(self, s); });
+// Inspect a completed request. The caller can set the URL last, install all
+// fields in bulk, or reuse an immutable request. Do not mutate its cached copy.
+static NSURLRequest *purchaseCopy(NSURLRequest *input) {
+    if (!ELStoreTransfer(input.URL)) {
+        if ([input.URL.path hasSuffix:@"/buyProduct"] || [input.URL.path hasSuffix:@"/updateProduct"])
+            os_log(OS_LOG_DEFAULT, "ELPurchase: unmatched destination");
+        return input;
     }
+    NSString *version = ELAgentVersion();
+    if (!version) {
+        os_log(OS_LOG_DEFAULT, "ELPurchase: disabled or unavailable");
+        return input;
+    }
+    NSString *before = [input valueForHTTPHeaderField:@"User-Agent"];
+    if (!before.length) {
+        os_log(OS_LOG_DEFAULT, "ELPurchase: missing agent");
+        return input;
+    }
+    NSString *after = ELPurchaseAgent(before, version);
+    if ([before isEqual:after]) {
+        os_log(OS_LOG_DEFAULT, "ELPurchase: unchanged agent");
+        return input;
+    }
+    NSMutableURLRequest *copy = [input mutableCopy];
+    if (!copy) return input;
+    [copy setValue:after forHTTPHeaderField:@"User-Agent"];
+    if (![[copy valueForHTTPHeaderField:@"User-Agent"] isEqual:after]) return input;
+    os_log(OS_LOG_DEFAULT, "ELPurchase: updated agent");
+    return copy;
+}
+
+typedef id (*StartTask)(id, SEL, NSURLRequest *);
+typedef id (*StartTaskWithHandler)(id, SEL, NSURLRequest *, id);
+
+static BOOL installPurchaseHeader(Class session) {
+    BOOL ready = NO;
+    for (NSString *name in @[@"dataTaskWithRequest:", @"dataTaskWithRequest:completionHandler:"]) {
+        SEL sel = NSSelectorFromString(name);
+        Method method = session ? class_getInstanceMethod(session, sel) : NULL;
+        if (!method) continue;
+        IMP original = method_getImplementation(method);
+        IMP next;
+        if (method_getNumberOfArguments(method) == 3) {
+            next = imp_implementationWithBlock(^id(id self, NSURLRequest *request) {
+                return ((StartTask)original)(self, sel, purchaseCopy(request));
+            });
+        } else {
+            next = imp_implementationWithBlock(^id(id self, NSURLRequest *request, id handler) {
+                return ((StartTaskWithHandler)original)(self, sel, purchaseCopy(request), handler);
+            });
+        }
+        // class_replaceMethod adds an override when inherited. Never patch a superclass.
+        class_replaceMethod(session, sel, next, method_getTypeEncoding(method));
+        ready = YES;
+    }
+    return ready;
 }
 
 __attribute__((constructor)) static void start(void) {
-    // Nothing at all while the App Store is still being loaded: EncoreStore.m says why.
-    if (!strcmp(getprogname(), "AppStore")) {
-        dispatch_async(dispatch_get_main_queue(), ^{ if (ELSystemHere()) hookPages(); });
-        return;
-    }
     @autoreleasepool {
-        // iOS 17 has the same methods with the same types, except the one about conflicts, which hook() then leaves out.
         if (!ELSystemHere()) return;
-        if (!strcmp(getprogname(), "TestFlight")) {
-            if ([NSBundle.mainBundle.bundleIdentifier isEqual:@"com.apple.TestFlight"]) hookTestFlight();
-            return;
+        const char *name = getprogname();
+        if (!strcmp(name, "appstored")) {
+            dlopen("/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices", RTLD_LAZY);
+            (void)ELStateToken();
+            int token;
+            notify_register_dispatch(EL_PURCHASE_CHANGED, &token, dispatch_get_main_queue(), ^(int notification) {
+                os_log(OS_LOG_DEFAULT, "ELPurchase: settings active=%{public}d", ELAgentVersion() != nil);
+            });
+            BOOL early = installEarlyPurchaseHeader(NSMutableURLRequest.class);
+            os_log(OS_LOG_DEFAULT, "ELPurchase: early installed=%{public}d", early);
+            BOOL installed = installPurchaseHeader(NSClassFromString(@"AMSURLSession"));
+            os_log(OS_LOG_DEFAULT, "ELPurchase: session installed=%{public}d", installed);
         }
-        hookInstaller();
-        if (!strcmp(getprogname(), "appstored")) hookStore();
-        os_log(OS_LOG_DEFAULT, "EncoreInstaller: loaded in %{public}s", getprogname());
+        else if (!strcmp(name, "installd") || !strcmp(name, "installcoordinationd") ||
+                 !strcmp(name, "com.apple.MobileInstallationHelperService")) hookInstaller();
     }
 }
